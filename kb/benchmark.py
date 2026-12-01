@@ -43,8 +43,10 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    gold_set = set(gold or [])
+    if not gold_set:
+        return None
+    return len(gold_set & set(pages or [])) / len(gold_set)
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +66,26 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    answer = answer or ""
+    if q.get("type") == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "abstained on an unanswerable question (no LLM call)"}
+    if not answer.strip():
+        return {"score": 0.0, "reason": "empty answer (no LLM call)"}
+
+    expected = q.get("expected", "")
+    reference = "; ".join(map(str, expected)) if isinstance(expected, list) else str(expected)
+    prompt = (f"Question type: {q.get('type', '')}\nQuestion: {q.get('question', '')}\n"
+              f"Reference answer (key facts): {reference}\n\nAnswer to grade:\n{answer}")
+    raw = llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=500)
+    data = llm.parse_json(raw, default={})
+    if not isinstance(data, dict):
+        data = {}
+    try:
+        score = float(data.get("score", 0))
+    except (TypeError, ValueError):
+        score = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda a: abs(a - score))      # clamp to the allowed grades
+    return {"score": score, "reason": str(data.get("reason") or "unparseable judge reply")}
 
 
 # --------------------------------------------------------------------------- run
@@ -76,11 +96,18 @@ def run_one(system: str, fn, q: dict) -> dict:
     try:
         out = fn(q["question"])
         error = None
-    except Exception as e:                                   # a broken system must not kill the run
-        out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"
+    except (Exception, SystemExit) as e:                     # a broken system must not kill the run
+        out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"   # (SystemExit: e.g. empty wiki)
     latency = time.perf_counter() - t0
     u = llm.reset_usage()
-    verdict = judge(q, out["answer"]) if not error else {"score": 0.0, "reason": error}
+    if error:
+        verdict = {"score": 0.0, "reason": error}
+    else:
+        try:
+            verdict = judge(q, out["answer"])
+        except Exception as e:                               # e.g. quota exhausted while judging
+            error = f"judge failed: {type(e).__name__}: {e}"
+            verdict = {"score": 0.0, "reason": error}
     llm.reset_usage()
     return {"id": q["id"], "type": q["type"], "system": system, "answer": out["answer"],
             "pages": out.get("pages", []), "recall": page_recall(out.get("pages", []), q["gold_pages"]),
@@ -103,7 +130,10 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
+        # Rows that ended in an error (quota, missing index, ...) are NOT done: they are retried, and
+        # report() keeps the latest row per (system, id), so the retry replaces the 0 score.
+        latest = {(r["system"], r["id"]): r for r in map(json.loads, RESULTS.read_text().splitlines())}
+        done = {key for key, r in latest.items() if not r.get("error")}
     jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
     with RESULTS.open("a") as f:
